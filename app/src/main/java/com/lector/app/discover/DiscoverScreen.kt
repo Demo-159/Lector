@@ -17,7 +17,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
@@ -34,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -70,7 +74,9 @@ fun DiscoverScreen(onOpenBook: (String) -> Unit) {
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                "Gratis y legal: Project Gutenberg. Los libros en español aparecen primero.",
+                "Buscamos en Project Gutenberg, Open Library y Google Books. Los de dominio " +
+                    "público se descargan gratis; el resto se abren en una web legal para leer, " +
+                    "pedir prestado o comprar. Los libros en español aparecen primero.",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -107,6 +113,7 @@ private fun ResultRow(
     onDownload: () -> Unit,
     onOpen: () -> Unit,
 ) {
+    val context = LocalContext.current
     Column(
         Modifier
             .fillMaxWidth()
@@ -144,6 +151,21 @@ private fun ResultRow(
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.size(8.dp)); Text("Descargando…")
             }
             book.downloadUrl != null -> Button(onClick = onDownload, modifier = Modifier.fillMaxWidth()) { Text("Descargar y leer") }
+            book.infoUrl != null -> OutlinedButton(
+                onClick = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(book.infoUrl))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp))
+                Spacer(Modifier.size(6.dp))
+                Text("Ver en la web · leer o comprar")
+            }
             else -> Text("Sin formato descargable", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -154,7 +176,7 @@ private fun Suggestions(onSearch: (String) -> Unit) {
     Column(Modifier.padding(top = 10.dp)) {
         Text("Prueba a buscar", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(8.dp))
-        listOf("Don Quijote", "Julio Verne", "Benito Pérez Galdós", "Shakespeare", "Jane Austen", "Edgar Allan Poe").forEach {
+        listOf("Crónica de una muerte anunciada", "Gabriel García Márquez", "Don Quijote", "Isabel Allende", "Julio Verne", "Jane Austen").forEach {
             Text(
                 it,
                 fontFamily = FontFamily.Serif,

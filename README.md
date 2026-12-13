@@ -12,8 +12,10 @@ Pensado para leer cómodo, guardar el progreso solo, y buscar libros gratis y le
 - **Progreso automático:** se guarda al instante en cada libro; la biblioteca te muestra «Seguir leyendo».
 - **Diccionario al tocar una palabra:** toca cualquier palabra del texto y ves su definición.
   Funciona sin conexión. También hay una pestaña de diccionario con buscador y palabras guardadas.
-- **Buscar libros en Internet:** busca en Project Gutenberg (API Gutendex), descarga en un toque y
-  lee. Solo fuentes gratuitas y legales (dominio público). Los libros en español aparecen primero.
+- **Buscar libros en Internet:** busca a la vez en Project Gutenberg (API Gutendex), Open Library y
+  Google Books. Los títulos de dominio público se descargan y leen en un toque; los que tienen
+  derechos de autor (p. ej. _Crónica de una muerte anunciada_) aparecen con un enlace para leerlos,
+  pedirlos prestados o comprarlos de forma legal. Los libros en español aparecen primero.
 - **Tu ritmo:** velocidad de lectura, minutos por día, libros terminados y palabras guardadas.
   Sin rachas que presionen.
 
@@ -44,6 +46,6 @@ Instálalo en el móvil con «orígenes desconocidos» permitido, o con `adb ins
 
 - Pasar página con botones de volumen y modo de paginación (además del desplazamiento).
 - Lectura en voz alta (TTS).
-- Más fuentes de búsqueda por OPDS (Standard Ebooks, Feedbooks, textos.info, Open Library).
+- Más fuentes de búsqueda por OPDS (Standard Ebooks, Feedbooks, textos.info).
 - Diccionario español completo descargable y traducción.
 - Marcadores y notas; exportar subrayados.

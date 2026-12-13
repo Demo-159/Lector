@@ -7,6 +7,9 @@ import com.lector.app.data.AppDatabase
 import com.lector.app.data.Book
 import com.lector.app.data.BookFormat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -14,6 +17,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.text.Normalizer
 
 data class RemoteBook(
     val sourceId: String,
@@ -22,13 +26,17 @@ data class RemoteBook(
     val language: String,
     val epubUrl: String?,
     val textUrl: String?,
+    /** A legal web page to read, borrow or buy the book when there is no free file to download. */
+    val infoUrl: String?,
     val source: String,
     val coverColor: Long,
 ) {
+    /** A free, legal file we can download straight into the library. */
     val downloadUrl: String? get() = epubUrl ?: textUrl
     val formatLabel: String get() = when {
         epubUrl != null -> "EPUB"
         textUrl != null -> "TXT"
+        infoUrl != null -> "WEB"
         else -> "—"
     }
 }
@@ -37,10 +45,47 @@ object RemoteBooks {
 
     private const val UA = "LectorApp/0.1 (Android; ebook reader)"
 
-    suspend fun search(query: String): List<RemoteBook> = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext emptyList()
-        runCatching { gutendex(query) }.getOrDefault(emptyList())
+    /**
+     * Searches every source in parallel and merges the results. Project Gutenberg offers free,
+     * public-domain files we can download in the app; Open Library and Google Books widen the
+     * catalogue (so copyrighted titles like "Crónica de una muerte anunciada" show up) and link
+     * out to a legal place to read, borrow or buy them.
+     */
+    suspend fun search(query: String): List<RemoteBook> = coroutineScope {
+        if (query.isBlank()) return@coroutineScope emptyList()
+        val tasks = listOf(
+            async(Dispatchers.IO) { runCatching { gutendex(query) }.getOrDefault(emptyList()) },
+            async(Dispatchers.IO) { runCatching { openLibrary(query) }.getOrDefault(emptyList()) },
+            async(Dispatchers.IO) { runCatching { googleBooks(query) }.getOrDefault(emptyList()) },
+        )
+        val merged = dedup(tasks.awaitAll().flatten())
+        // Spanish first, then titles we can download for free, then the rest.
+        merged.sortedWith(
+            compareByDescending<RemoteBook> { it.language == "es" }
+                .thenByDescending { it.downloadUrl != null },
+        )
     }
+
+    private fun dedup(books: List<RemoteBook>): List<RemoteBook> {
+        val byKey = LinkedHashMap<String, RemoteBook>()
+        for (b in books) {
+            val key = normalize(b.title) + "|" + normalize(b.author).take(20)
+            val existing = byKey[key]
+            when {
+                existing == null -> byKey[key] = b
+                // Prefer the entry we can actually download for free.
+                existing.downloadUrl == null && b.downloadUrl != null -> byKey[key] = b
+            }
+        }
+        return byKey.values.toList()
+    }
+
+    private fun normalize(s: String): String =
+        Normalizer.normalize(s, Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+            .lowercase()
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
 
     private fun gutendex(query: String): List<RemoteBook> {
         val q = URLEncoder.encode(query, "UTF-8")
@@ -77,13 +122,106 @@ object RemoteBooks {
                     language = language,
                     epubUrl = epub,
                     textUrl = text,
+                    infoUrl = null,
                     source = "Project Gutenberg",
                     coverColor = Books.coverColorFor(title),
                 ),
             )
         }
-        // Spanish first, then the rest.
-        return out.sortedByDescending { it.language == "es" }
+        return out
+    }
+
+    /**
+     * Open Library (Internet Archive). Huge catalogue including copyrighted titles. We don't try to
+     * pull a file from here — some scans are public domain and some are lending-only — so each hit
+     * links to its Open Library page, where the reader can read, borrow or buy it legally.
+     */
+    private fun openLibrary(query: String): List<RemoteBook> {
+        val q = URLEncoder.encode(query, "UTF-8")
+        val json = httpGet(
+            "https://openlibrary.org/search.json?q=$q&limit=20" +
+                "&fields=key,title,author_name,language,ebook_access",
+        )
+        val docs = JSONObject(json).optJSONArray("docs") ?: return emptyList()
+        val out = ArrayList<RemoteBook>(docs.length())
+        for (i in 0 until docs.length()) {
+            val d = docs.getJSONObject(i)
+            val title = d.optString("title")
+            if (title.isBlank()) continue
+            val key = d.optString("key")
+            if (key.isBlank()) continue
+            val authors = d.optJSONArray("author_name")
+            val author = if (authors != null && authors.length() > 0) authors.getString(0) else "Autor desconocido"
+            // A work lists every language it was published in; favour Spanish for this app.
+            val langs = d.optJSONArray("language")
+            val language = when {
+                langs == null || langs.length() == 0 -> ""
+                (0 until langs.length()).any { langs.getString(it).lowercase() in setOf("spa", "es") } -> "es"
+                else -> mapLang(langs.getString(0))
+            }
+            out.add(
+                RemoteBook(
+                    sourceId = "openlibrary:$key",
+                    title = title,
+                    author = author,
+                    language = language,
+                    epubUrl = null,
+                    textUrl = null,
+                    infoUrl = "https://openlibrary.org$key",
+                    source = "Open Library",
+                    coverColor = Books.coverColorFor(title),
+                ),
+            )
+        }
+        return out
+    }
+
+    /**
+     * Google Books. Broadest catalogue of all. Copyrighted titles come back with a preview/buy
+     * page; public-domain ones carry a free "read/download" button on that same page. We link to it
+     * rather than downloading, so the reader always lands on a legal copy.
+     */
+    private fun googleBooks(query: String): List<RemoteBook> {
+        val q = URLEncoder.encode(query, "UTF-8")
+        val json = httpGet("https://www.googleapis.com/books/v1/volumes?q=$q&maxResults=20&country=US")
+        val items = JSONObject(json).optJSONArray("items") ?: return emptyList()
+        val out = ArrayList<RemoteBook>(items.length())
+        for (i in 0 until items.length()) {
+            val item = items.getJSONObject(i)
+            val info = item.optJSONObject("volumeInfo") ?: continue
+            val title = info.optString("title")
+            if (title.isBlank()) continue
+            val authors = info.optJSONArray("authors")
+            val author = if (authors != null && authors.length() > 0) authors.getString(0) else "Autor desconocido"
+            val language = mapLang(info.optString("language"))
+            val link = info.optString("canonicalVolumeLink").ifBlank { info.optString("infoLink") }
+            if (link.isBlank()) continue
+            out.add(
+                RemoteBook(
+                    sourceId = "google:${item.optString("id")}",
+                    title = title,
+                    author = author,
+                    language = language,
+                    epubUrl = null,
+                    textUrl = null,
+                    infoUrl = link,
+                    source = "Google Books",
+                    coverColor = Books.coverColorFor(title),
+                ),
+            )
+        }
+        return out
+    }
+
+    /** Open Library uses ISO 639-2 codes (spa, eng); the app keys off the 2-letter ones. */
+    private fun mapLang(code: String): String = when (code.lowercase()) {
+        "spa", "es" -> "es"
+        "eng", "en" -> "en"
+        "fre", "fra", "fr" -> "fr"
+        "ger", "deu", "de" -> "de"
+        "ita", "it" -> "it"
+        "por", "pt" -> "pt"
+        else -> code.lowercase()
     }
 
     /** Download a remote book into the library and return the stored [Book]. */
