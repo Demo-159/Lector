@@ -1,7 +1,11 @@
 package com.lector.app.discover
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,9 +23,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -34,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -49,6 +57,7 @@ fun DiscoverScreen(onOpenBook: (String) -> Unit) {
     val state by vm.state.collectAsState()
     val downloading by vm.downloading.collectAsState()
     val downloaded by vm.downloaded.collectAsState()
+    val context = LocalContext.current
 
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
@@ -69,8 +78,11 @@ fun DiscoverScreen(onOpenBook: (String) -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(8.dp))
+            SourceChips(selected = state.sources, onToggle = vm::toggleSource)
+            Spacer(Modifier.height(6.dp))
             Text(
-                "Gratis y legal: Project Gutenberg. Los libros en español aparecen primero.",
+                "Project Gutenberg es gratis y legal. LibGen, Anna's Archive y Z-Library " +
+                    "pueden contener obras con derechos de autor: úsalos bajo tu responsabilidad.",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -90,11 +102,35 @@ fun DiscoverScreen(onOpenBook: (String) -> Unit) {
                 have = downloaded.contains(book.sourceId),
                 onDownload = { vm.download(book) { bid -> onOpenBook(bid) } },
                 onOpen = { onOpenBook(RemoteBooks.bookIdFor(book.sourceId)) },
+                onOpenExternal = { url ->
+                    runCatching {
+                        val i = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(i)
+                    }
+                },
             )
         }
 
         if (!state.loading && !state.searched) {
             item { Suggestions(onSearch = { vm.setQuery(it); vm.search() }) }
+        }
+    }
+}
+
+@Composable
+private fun SourceChips(selected: Set<Source>, onToggle: (Source) -> Unit) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+    ) {
+        Source.values().forEach { s ->
+            FilterChip(
+                selected = s in selected,
+                onClick = { onToggle(s) },
+                label = { Text(s.label, fontSize = 12.sp) },
+                colors = FilterChipDefaults.filterChipColors(),
+            )
         }
     }
 }
@@ -106,6 +142,7 @@ private fun ResultRow(
     have: Boolean,
     onDownload: () -> Unit,
     onOpen: () -> Unit,
+    onOpenExternal: (String) -> Unit,
 ) {
     Column(
         Modifier
@@ -120,18 +157,19 @@ private fun ResultRow(
             Column(Modifier.weight(1f)) {
                 Text(book.title, fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(
-                    "${book.author}${if (book.language == "es") " · español" else if (book.language.isNotBlank()) " · ${book.language}" else ""} · ${book.source}",
+                    buildString {
+                        append(book.author)
+                        if (book.language == "es") append(" · español")
+                        else if (book.language.isNotBlank()) append(" · ${book.language}")
+                        append(" · ${book.sourceLabel}")
+                    },
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(6.dp))
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer)
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    Text(book.formatLabel, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Pill(book.formatLabel)
+                    book.extraLabel?.takeIf { it != book.formatLabel }?.let { Pill(it) }
                 }
             }
         }
@@ -144,8 +182,23 @@ private fun ResultRow(
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.size(8.dp)); Text("Descargando…")
             }
             book.downloadUrl != null -> Button(onClick = onDownload, modifier = Modifier.fillMaxWidth()) { Text("Descargar y leer") }
+            book.externalUrl != null -> OutlinedButton(onClick = { onOpenExternal(book.externalUrl) }, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.OpenInNew, null, Modifier.size(18.dp)); Spacer(Modifier.size(6.dp)); Text("Abrir en navegador")
+            }
             else -> Text("Sin formato descargable", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+    }
+}
+
+@Composable
+private fun Pill(text: String) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(MaterialTheme.colorScheme.primaryContainer)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onPrimaryContainer)
     }
 }
 

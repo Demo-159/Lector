@@ -15,6 +15,7 @@ data class DiscoverState(
     val results: List<RemoteBook> = emptyList(),
     val error: String? = null,
     val searched: Boolean = false,
+    val sources: Set<Source> = setOf(Source.GUTENBERG),
 )
 
 class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
@@ -33,13 +34,22 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setQuery(q: String) { _state.value = _state.value.copy(query = q) }
 
+    fun toggleSource(source: Source) {
+        val current = _state.value.sources
+        val next = if (source in current) current - source else current + source
+        // Keep at least one source selected.
+        _state.value = _state.value.copy(sources = if (next.isEmpty()) current else next)
+        if (_state.value.searched) search()
+    }
+
     fun search() {
         val q = _state.value.query.trim()
         if (q.isEmpty()) return
+        val sources = _state.value.sources
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
             _state.value = _state.value.copy(loading = true, error = null, searched = true)
-            val result = runCatching { RemoteBooks.search(q) }
+            val result = runCatching { RemoteBooks.search(q, sources) }
             _state.value = result.fold(
                 onSuccess = { list -> _state.value.copy(loading = false, results = list, error = if (list.isEmpty()) "Sin resultados." else null) },
                 onFailure = { _state.value.copy(loading = false, error = "No se pudo buscar. Revisa tu conexión.") },

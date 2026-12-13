@@ -12,8 +12,13 @@ Pensado para leer cómodo, guardar el progreso solo, y buscar libros gratis en I
 - **Progreso automático:** se guarda al instante en cada libro; la biblioteca te muestra «Seguir leyendo».
 - **Diccionario al tocar una palabra:** toca cualquier palabra del texto y ves su definición.
   Funciona sin conexión. También hay una pestaña de diccionario con buscador y palabras guardadas.
-- **Buscar libros en Internet:** busca en Project Gutenberg (API Gutendex), descarga en un toque y
-  lee. Solo fuentes gratuitas. Los libros en español aparecen primero.
+- **Buscar libros en Internet:** varias fuentes seleccionables desde la pestaña Buscar:
+  - **Project Gutenberg** (API Gutendex): gratis y legal, descarga directa dentro de la app.
+  - **LibGen**: búsqueda integrada; descarga en un toque a través del enlace de `library.lol`.
+  - **Anna's Archive**: búsqueda integrada; «Abrir en navegador» para elegir réplica y descargar.
+  - **Z-Library**: abre la búsqueda en el navegador (requiere cuenta Z-Library).
+  Los libros en español aparecen primero. LibGen, Anna's Archive y Z-Library pueden contener
+  obras con derechos de autor: están desactivados por defecto; actívalos bajo tu responsabilidad.
 - **Tu ritmo:** velocidad de lectura, minutos por día, libros terminados y palabras guardadas.
   Sin rachas que presionen.
 
@@ -45,5 +50,6 @@ Instálalo en el móvil con «orígenes desconocidos» permitido, o con `adb ins
 - Pasar página con botones de volumen y modo de paginación (además del desplazamiento).
 - Lectura en voz alta (TTS).
 - Más fuentes de búsqueda por OPDS (Standard Ebooks, Feedbooks, textos.info, Open Library).
+- Resolver mirrors de Anna's Archive sin salir de la app.
 - Diccionario español completo descargable y traducción.
 - Marcadores y notas; exportar subrayados.
