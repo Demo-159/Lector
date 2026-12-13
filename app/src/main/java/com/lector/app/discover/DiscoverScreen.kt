@@ -94,6 +94,16 @@ fun DiscoverScreen(onOpenBook: (String) -> Unit) {
         state.error?.let { err ->
             item { Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 12.dp)) }
         }
+        if (!state.loading && state.failedSources.isNotEmpty()) {
+            item {
+                Text(
+                    "Sin respuesta de: ${state.failedSources.joinToString { it.label }}. " +
+                        "Puede que estén caídas o bloqueadas en tu red.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
 
         items(state.results, key = { it.sourceId }) { book ->
             ResultRow(
@@ -167,10 +177,7 @@ private fun ResultRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Pill(book.formatLabel)
-                    book.extraLabel?.takeIf { it != book.formatLabel }?.let { Pill(it) }
-                }
+                Pill(book.formatLabel)
             }
         }
         Spacer(Modifier.height(10.dp))
@@ -180,6 +187,12 @@ private fun ResultRow(
             }
             busy -> OutlinedButton(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.size(8.dp)); Text("Descargando…")
+            }
+            book.downloadUrl != null && book.externalUrl != null -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onDownload, modifier = Modifier.weight(1f)) { Text("Descargar y leer") }
+                OutlinedButton(onClick = { onOpenExternal(book.externalUrl) }) {
+                    Icon(Icons.Filled.OpenInNew, null, Modifier.size(18.dp)); Spacer(Modifier.size(6.dp)); Text("Ver en web")
+                }
             }
             book.downloadUrl != null -> Button(onClick = onDownload, modifier = Modifier.fillMaxWidth()) { Text("Descargar y leer") }
             book.externalUrl != null -> OutlinedButton(onClick = { onOpenExternal(book.externalUrl) }, modifier = Modifier.fillMaxWidth()) {

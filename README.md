@@ -12,13 +12,18 @@ Pensado para leer cómodo, guardar el progreso solo, y buscar libros gratis en I
 - **Progreso automático:** se guarda al instante en cada libro; la biblioteca te muestra «Seguir leyendo».
 - **Diccionario al tocar una palabra:** toca cualquier palabra del texto y ves su definición.
   Funciona sin conexión. También hay una pestaña de diccionario con buscador y palabras guardadas.
-- **Buscar libros en Internet:** varias fuentes seleccionables desde la pestaña Buscar:
+- **Buscar libros en Internet:** busca a la vez en todas las fuentes (se pueden desactivar con los
+  chips de la pestaña Buscar):
   - **Project Gutenberg** (API Gutendex): gratis y legal, descarga directa dentro de la app.
-  - **LibGen**: búsqueda integrada; descarga en un toque a través del enlace de `library.lol`.
-  - **Anna's Archive**: búsqueda integrada; «Abrir en navegador» para elegir réplica y descargar.
+  - **LibGen** (mirrors tipo libgen.li: .li, .gl, .bz, .la, .vg): búsqueda integrada y descarga
+    directa de EPUB, PDF y TXT.
+  - **Anna's Archive** (annas-archive.gl, .pk, .gd): búsqueda integrada; descarga directa si el
+    archivo está en LibGen y, si no, «Ver en web».
   - **Z-Library**: abre la búsqueda en el navegador (requiere cuenta Z-Library).
-  Los libros en español aparecen primero. LibGen, Anna's Archive y Z-Library pueden contener
-  obras con derechos de autor: están desactivados por defecto; actívalos bajo tu responsabilidad.
+  Los libros en español aparecen primero y los duplicados (mismo md5) se muestran una sola vez.
+  Si una fuente no responde se indica cuál. Los dominios de estas webs cambian a menudo: la lista
+  de mirrors está en `discover/RemoteBooks.kt`. LibGen, Anna's Archive y Z-Library pueden contener
+  obras con derechos de autor: úsalos bajo tu responsabilidad.
 - **Tu ritmo:** velocidad de lectura, minutos por día, libros terminados y palabras guardadas.
   Sin rachas que presionen.
 

@@ -3,9 +3,11 @@ package com.lector.app.discover
 import android.content.Context
 import com.lector.app.book.Books
 import com.lector.app.book.Epub
+import com.lector.app.book.Html
 import com.lector.app.data.AppDatabase
 import com.lector.app.data.Book
 import com.lector.app.data.BookFormat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -30,59 +32,75 @@ data class RemoteBook(
     val title: String,
     val author: String,
     val language: String,
-    val epubUrl: String?,
-    val textUrl: String?,
+    /** Direct file URL, or `libgen://<md5>` to be resolved through a LibGen mirror. */
+    val downloadUrl: String?,
+    val format: BookFormat?,
     val source: Source,
     val coverColor: Long,
-    /** When set and no direct URL is available, the result opens in the browser. */
+    /** Page to open in the browser (book page or the site's search). */
     val externalUrl: String? = null,
-    val extraLabel: String? = null,
 ) {
     val sourceLabel: String get() = source.label
-    val downloadUrl: String? get() = epubUrl ?: textUrl
-    val formatLabel: String get() = when {
-        epubUrl != null -> "EPUB"
-        textUrl != null -> "TXT"
-        externalUrl != null -> "WEB"
-        else -> "—"
+    val formatLabel: String get() = when (format) {
+        BookFormat.EPUB -> "EPUB"
+        BookFormat.TXT -> "TXT"
+        BookFormat.PDF -> "PDF"
+        BookFormat.HTML -> "HTML"
+        else -> if (externalUrl != null) "WEB" else "—"
     }
 }
 
+data class SearchOutcome(val books: List<RemoteBook>, val failed: List<Source>)
+
 object RemoteBooks {
 
-    private const val UA = "LectorApp/0.1 (Android; ebook reader)"
+    private const val UA = "Mozilla/5.0 (Linux; Android 14) LectorApp/0.1"
+    private const val MAX_PER_SOURCE = 25
 
-    /** Search the given sources in parallel, merging results (Spanish first). */
-    suspend fun search(query: String, sources: Set<Source>): List<RemoteBook> = withContext(Dispatchers.IO) {
-        if (query.isBlank() || sources.isEmpty()) return@withContext emptyList()
-        val merged = coroutineScope {
+    // Shadow-library domains change often; the first one that answers is remembered.
+    private val LIBGEN_MIRRORS = listOf("libgen.li", "libgen.gl", "libgen.bz", "libgen.la", "libgen.vg")
+    private val ANNAS_MIRRORS = listOf("annas-archive.gl", "annas-archive.pk", "annas-archive.gd")
+    private const val ZLIB_HOST = "z-library.sk"
+
+    @Volatile private var libgenHost: String? = null
+    @Volatile private var annasHost: String? = null
+
+    suspend fun search(query: String, sources: Set<Source>): SearchOutcome = withContext(Dispatchers.IO) {
+        if (query.isBlank() || sources.isEmpty()) return@withContext SearchOutcome(emptyList(), emptyList())
+        val perSource = coroutineScope {
             sources.map { s ->
                 async {
-                    runCatching {
-                        when (s) {
+                    try {
+                        s to when (s) {
                             Source.GUTENBERG -> gutendex(query)
                             Source.LIBGEN -> libgen(query)
                             Source.ANNAS -> annas(query)
                             Source.ZLIBRARY -> zlibrary(query)
                         }
-                    }.getOrDefault(emptyList())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        s to null
+                    }
                 }
             }.awaitAll()
-        }.flatten()
-        // Deduplicate by sourceId; Spanish first; then by source order; then by title.
-        merged.distinctBy { it.sourceId }.sortedWith(
-            compareByDescending<RemoteBook> { it.language == "es" || it.language == "spa" }
-                .thenBy { it.source.ordinal }
-                .thenBy { it.title.lowercase() },
-        )
+        }
+        val failed = perSource.filter { it.second == null }.map { it.first }.sortedBy { it.ordinal }
+        val books = perSource.mapNotNull { it.second }.flatten()
+            .sortedWith(
+                compareByDescending<RemoteBook> { it.language == "es" }
+                    .thenBy { it.source.ordinal },
+            )
+            // LibGen and Anna's share md5 ids; keep the first (LibGen, which downloads directly).
+            .distinctBy { it.sourceId }
+        SearchOutcome(books, failed)
     }
 
     // ───────────────────────────── Project Gutenberg ─────────────────────────────
 
     private fun gutendex(query: String): List<RemoteBook> {
         val q = URLEncoder.encode(query, "UTF-8")
-        val json = httpGet("https://gutendex.com/books?search=$q")
-        val root = JSONObject(json)
+        val root = JSONObject(httpGet("https://gutendex.com/books?search=$q"))
         val results = root.optJSONArray("results") ?: return emptyList()
         val out = ArrayList<RemoteBook>(results.length())
         for (i in 0 until results.length()) {
@@ -112,8 +130,12 @@ object RemoteBooks {
                     title = title,
                     author = author,
                     language = language,
-                    epubUrl = epub,
-                    textUrl = text,
+                    downloadUrl = epub ?: text,
+                    format = when {
+                        epub != null -> BookFormat.EPUB
+                        text != null -> BookFormat.TXT
+                        else -> null
+                    },
                     source = Source.GUTENBERG,
                     coverColor = Books.coverColorFor(title),
                 ),
@@ -126,115 +148,145 @@ object RemoteBooks {
 
     private fun libgen(query: String): List<RemoteBook> {
         val q = URLEncoder.encode(query, "UTF-8")
-        // Fiction catalog tends to include EPUB/MOBI; the 'simple' view is easy to parse.
-        val html = runCatching {
-            httpGet("https://libgen.is/fiction/?q=$q&language=&format=epub")
-        }.getOrElse { httpGet("https://libgen.rs/fiction/?q=$q&language=&format=epub") }
-        // Each row in the results table is <tr>…</tr>; md5 hashes identify the book.
-        val rows = Regex("<tr>([\\s\\S]*?)</tr>", RegexOption.IGNORE_CASE).findAll(html)
+        val path = "/index.php?req=$q&columns%5B%5D=t&columns%5B%5D=a" +
+            "&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&res=50&filesuns=all"
+        val (host, html) = firstWorking(LIBGEN_MIRRORS, libgenHost) { h -> httpGet("https://$h$path") }
+        libgenHost = host
+        return parseLibgen(html, host)
+    }
+
+    /** Parses a libgen.li-style results table (`id="tablelibgen"`). */
+    internal fun parseLibgen(html: String, host: String): List<RemoteBook> {
+        val table = Regex("""<table[^>]*id=["']tablelibgen["'][\s\S]*?</table>""", RegexOption.IGNORE_CASE)
+            .find(html)?.value ?: html
+        // Map columns by header text so a reordered table still parses.
+        val headers = Regex("""<th[^>]*>([\s\S]*?)</th>""", RegexOption.IGNORE_CASE)
+            .findAll(table).map { cleanHtml(it.groupValues[1]).lowercase() }.toList()
+        fun col(vararg names: String, default: Int) =
+            headers.indexOfFirst { h -> names.any { h.contains(it) } }.takeIf { it >= 0 } ?: default
+        val titleCol = col("title", "título", default = 0)
+        val authorCol = col("author", "autor", default = 1)
+        val langCol = col("language", "idioma", default = 4)
+        val extCol = col("ext", default = 7)
+
         val out = ArrayList<RemoteBook>()
-        val md5Re = Regex("""([a-fA-F0-9]{32})""")
+        val rowRe = Regex("""<tr[^>]*>([\s\S]*?)</tr>""", RegexOption.IGNORE_CASE)
         val cellRe = Regex("""<td[^>]*>([\s\S]*?)</td>""", RegexOption.IGNORE_CASE)
-        for (row in rows) {
-            val cells = cellRe.findAll(row.groupValues[1]).map { it.groupValues[1] }.toList()
-            if (cells.size < 5) continue
-            val md5 = md5Re.find(row.groupValues[1])?.value?.lowercase() ?: continue
-            val author = cleanHtml(cells[0])
-            // Second cell holds the title inside an <a>; strip "ISBN/series" tail.
-            val titleCell = cells[1]
-            val title = cleanHtml(Regex("""<a[^>]*>([\s\S]*?)</a>""").find(titleCell)?.groupValues?.get(1) ?: titleCell)
-            if (title.isBlank() || author.isBlank()) continue
-            val language = cleanHtml(cells.getOrNull(2).orEmpty())
-            val ext = cleanHtml(cells.getOrNull(4).orEmpty()).lowercase().let { raw ->
-                raw.substringBefore('/').substringBefore(' ').trim()
-            }
-            if (ext.isNotEmpty() && ext != "epub" && ext != "txt") continue
-            val isEpub = ext.isEmpty() || ext == "epub"
+        for (row in rowRe.findAll(table)) {
+            val body = row.groupValues[1]
+            val md5 = MD5_RE.find(body)?.groupValues?.get(1)?.lowercase() ?: continue
+            val cells = cellRe.findAll(body).map { it.groupValues[1] }.toList()
+            if (cells.size <= maxOf(titleCol, authorCol)) continue
+            val title = libgenTitle(cells[titleCol])
+            if (title.isBlank()) continue
+            val format = formatFor(cleanHtml(cells.getOrNull(extCol).orEmpty()))
             out.add(
                 RemoteBook(
-                    sourceId = "libgen:$md5",
+                    sourceId = "md5:$md5",
                     title = title,
-                    author = author,
-                    language = languageCode(language),
-                    epubUrl = if (isEpub) libgenDownloadRef(md5) else null,
-                    textUrl = if (!isEpub) libgenDownloadRef(md5) else null,
+                    author = cleanHtml(cells[authorCol]).ifBlank { "Autor desconocido" },
+                    language = languageCode(cleanHtml(cells.getOrNull(langCol).orEmpty())),
+                    downloadUrl = if (format != null) "libgen://$md5" else null,
+                    format = format,
                     source = Source.LIBGEN,
                     coverColor = Books.coverColorFor(title),
-                    externalUrl = "https://libgen.is/fiction/$md5",
-                    extraLabel = if (ext.isNotEmpty()) ext.uppercase() else null,
+                    externalUrl = "https://$host/ads.php?md5=$md5",
                 ),
             )
-            if (out.size >= 25) break
+            if (out.size >= MAX_PER_SOURCE) break
         }
         return out
     }
 
-    /** Resolves library.lol's landing page to the direct download URL just-in-time. */
-    private fun libgenDownloadRef(md5: String): String = "libgen://$md5"
+    private fun libgenTitle(cell: String): String {
+        // The title cell also holds series links, ISBNs and badges; prefer the edition link.
+        val links = Regex("""<a\s[^>]*href=["']([^"']*)["'][^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
+            .findAll(cell).map { it.groupValues[1] to cleanHtml(it.groupValues[2]) }
+            .filter { it.second.isNotBlank() }.toList()
+        val edition = links.firstOrNull { it.first.contains("edition.php") || it.first.contains("book/index.php") }
+        val best = edition ?: links.filterNot { it.first.contains("series.php") }.maxByOrNull { it.second.length }
+        return best?.second ?: cleanHtml(cell)
+    }
 
-    private fun resolveLibgenUrl(md5: String): String? {
-        // library.lol is the stable download mirror; its page has a "GET" button to the real file.
-        val landings = listOf(
-            "http://library.lol/main/$md5",
-            "http://library.lol/fiction/$md5",
-        )
-        for (page in landings) {
-            val html = runCatching { httpGet(page) }.getOrNull() ?: continue
-            // The main "GET" link: <div id="download"><h2><a href="…">GET</a></h2>
-            val link = Regex("""id=["']download["'][\s\S]*?<a\s+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .find(html)?.groupValues?.get(1)
-            if (!link.isNullOrBlank()) return link
+    /** Follows a LibGen mirror's `ads.php` page to its `get.php` file link. */
+    private fun downloadFromLibgen(md5: String, dest: File): Boolean {
+        val hosts = listOfNotNull(libgenHost) + LIBGEN_MIRRORS.filter { it != libgenHost }
+        for (host in hosts) {
+            val ads = "https://$host/ads.php?md5=$md5"
+            val html = runCatching { httpGet(ads) }.getOrNull() ?: continue
+            val href = Regex("""href=["']([^"']*get\.php\?[^"']*)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.get(1)?.replace("&amp;", "&") ?: continue
+            val url = URL(URL(ads), href).toString()
+            if (runCatching { download(url, dest) }.isSuccess && looksLikeBook(dest)) {
+                libgenHost = host
+                return true
+            }
         }
-        return null
+        return false
     }
 
     // ───────────────────────────── Anna's Archive ─────────────────────────────
 
     private fun annas(query: String): List<RemoteBook> {
         val q = URLEncoder.encode(query, "UTF-8")
-        val raw = httpGet("https://annas-archive.org/search?q=$q&ext=epub&sort=&lang=es&lang=en")
-        // Anna's Archive hides additional results inside HTML comments so the browser renders
-        // them lazily; strip the comment markers so our regex can see every card.
+        val (host, html) = firstWorking(ANNAS_MIRRORS, annasHost) { h -> httpGet("https://$h/search?q=$q") }
+        annasHost = host
+        return parseAnnas(html, host)
+    }
+
+    /**
+     * Parses Anna's Archive search results. Each card is the stretch of HTML between one
+     * `/md5/<hash>` link and the next distinct hash, so class-name changes don't break it.
+     */
+    internal fun parseAnnas(raw: String, host: String): List<RemoteBook> {
+        // Extra results are served inside HTML comments for lazy rendering.
         val html = raw.replace("<!--", "").replace("-->", "")
-        // Results are a stack of <a href="/md5/HASH" …> blocks containing title/author/lang.
-        val entryRe = Regex(
-            """<a[^>]*href=["']/md5/([a-fA-F0-9]{32})["'][\s\S]*?</a>""",
-            RegexOption.IGNORE_CASE,
-        )
+            .replace(Regex("""<script[\s\S]*?</script>""", RegexOption.IGNORE_CASE), "")
+        val firstPos = LinkedHashMap<String, Int>()
+        for (m in Regex("""href=["']/md5/([a-fA-F0-9]{32})""").findAll(html)) {
+            firstPos.putIfAbsent(m.groupValues[1].lowercase(), m.range.first)
+        }
+        val starts = firstPos.entries.toList()
         val out = ArrayList<RemoteBook>()
-        for (m in entryRe.findAll(html)) {
-            val md5 = m.groupValues[1].lowercase()
-            val block = m.value
-            // Title: the biggest <h3> in the card.
-            val title = cleanHtml(
-                Regex("""<h3[^>]*>([\s\S]*?)</h3>""", RegexOption.IGNORE_CASE).find(block)?.groupValues?.get(1)
-                    ?: Regex("""<div[^>]*truncate[^>]*>([\s\S]*?)</div>""", RegexOption.IGNORE_CASE)
-                        .find(block)?.groupValues?.get(1)
-                    ?: continue,
-            )
-            if (title.isBlank()) continue
-            // Author line comes in a smaller <div>; language is a plain-text tag near the start.
-            val author = cleanHtml(
-                Regex("""<div[^>]*italic[^>]*>([\s\S]*?)</div>""", RegexOption.IGNORE_CASE).find(block)?.groupValues?.get(1)
-                    ?: "",
-            ).ifBlank { "Autor desconocido" }
-            val language = Regex("""\[([a-z]{2,3})(?:,[a-z]{2,3})*]""").find(block)?.groupValues?.get(1).orEmpty()
-            val ext = Regex("""\.(epub|txt|pdf)\b""", RegexOption.IGNORE_CASE).find(block)?.groupValues?.get(1)?.lowercase()
+        for ((i, entry) in starts.withIndex()) {
+            val md5 = entry.key
+            // Back up to the start of the enclosing tag so the first link is whole.
+            val from = html.lastIndexOf('<', entry.value).coerceAtLeast(0)
+            val to = starts.getOrNull(i + 1)?.value?.let { html.lastIndexOf('<', it) } ?: minOf(html.length, from + 6000)
+            val card = html.substring(from, maxOf(from, to))
+
+            val h3 = Regex("""<h3[^>]*>([\s\S]*?)</h3>""", RegexOption.IGNORE_CASE).find(card)?.groupValues?.get(1)
+            val linkTexts = Regex("""<a[^>]*href=["']/md5/$md5["'][^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
+                .findAll(card).map { cleanHtml(it.groupValues[1]) }.filter { it.isNotBlank() }.toList()
+            val title = h3?.let(::cleanHtml)?.takeIf { it.isNotBlank() } ?: linkTexts.maxByOrNull { it.length } ?: continue
+
+            val author = Regex("""<a[^>]*href=["']/search\?q=[^"']*["'][^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
+                .findAll(card).map { cleanHtml(it.groupValues[1]) }.firstOrNull { it.isNotBlank() && it != title }
+                ?: Regex("""<div[^>]*italic[^>]*>([\s\S]*?)</div>""", RegexOption.IGNORE_CASE)
+                    .findAll(card).map { cleanHtml(it.groupValues[1]) }.lastOrNull { it.isNotBlank() }
+                ?: "Autor desconocido"
+
+            val text = cleanHtml(card)
+            val language = Regex("""\[([a-z]{2,3})]""").find(text)?.groupValues?.get(1).orEmpty()
+            val ext = Regex("""(?:\.|·\s*|,\s*)(epub|pdf|txt|mobi|azw3|fb2|djvu|cbr|cbz)\b""", RegexOption.IGNORE_CASE)
+                .find(text)?.groupValues?.get(1)?.lowercase()
+            val format = ext?.let(::formatFor)
+            // Files mirrored from LibGen ("lgli"/"lgrs") can be fetched directly by md5.
+            val onLibgen = Regex("""\blg(li|rs)\b""").containsMatchIn(text)
             out.add(
                 RemoteBook(
-                    sourceId = "annas:$md5",
+                    sourceId = "md5:$md5",
                     title = title,
                     author = author,
                     language = languageCode(language),
-                    epubUrl = null,
-                    textUrl = null,
+                    downloadUrl = if (format != null && onLibgen) "libgen://$md5" else null,
+                    format = format,
                     source = Source.ANNAS,
                     coverColor = Books.coverColorFor(title),
-                    externalUrl = "https://annas-archive.org/md5/$md5",
-                    extraLabel = ext?.uppercase(),
+                    externalUrl = "https://$host/md5/$md5",
                 ),
             )
-            if (out.size >= 25) break
+            if (out.size >= MAX_PER_SOURCE) break
         }
         return out
     }
@@ -242,20 +294,19 @@ object RemoteBooks {
     // ───────────────────────────── Z-Library ─────────────────────────────
 
     private fun zlibrary(query: String): List<RemoteBook> {
-        // Z-Library's search requires account sign-in and rotates domains behind Cloudflare,
-        // so we surface one synthetic result that opens its search page in the browser.
-        val q = URLEncoder.encode(query, "UTF-8")
+        // Z-Library needs a signed-in account behind Cloudflare: hand the search to the browser.
+        val q = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
         return listOf(
             RemoteBook(
                 sourceId = "zlib:search:$query",
                 title = "Buscar «$query» en Z-Library",
-                author = "Requiere cuenta Z-Library",
+                author = "Se abre en el navegador · requiere cuenta",
                 language = "",
-                epubUrl = null,
-                textUrl = null,
+                downloadUrl = null,
+                format = null,
                 source = Source.ZLIBRARY,
                 coverColor = Books.coverColorFor("Z$query"),
-                externalUrl = "https://z-library.sk/s/$q",
+                externalUrl = "https://$ZLIB_HOST/s/$q",
             ),
         )
     }
@@ -264,17 +315,28 @@ object RemoteBooks {
 
     /** Download a remote book into the library and return the stored [Book]. */
     suspend fun download(context: Context, remote: RemoteBook): Book? = withContext(Dispatchers.IO) {
-        val url = resolveDownload(remote) ?: return@withContext null
-        val isEpub = remote.epubUrl != null
+        val url = remote.downloadUrl ?: return@withContext null
         val id = idFor(remote.sourceId)
-        val ext = if (isEpub) "epub" else "txt"
+        val ext = when (remote.format) {
+            BookFormat.EPUB -> "epub"
+            BookFormat.PDF -> "pdf"
+            else -> "txt"
+        }
         val safeName = remote.title.replace(Regex("[^A-Za-z0-9._ -]"), "_").take(60).ifBlank { "libro" }
         val dest = File(Books.booksDir(context), "$id-$safeName.$ext")
 
-        download(url, dest)
+        val ok = if (url.startsWith("libgen://")) {
+            downloadFromLibgen(url.removePrefix("libgen://"), dest)
+        } else {
+            runCatching { download(url, dest) }.isSuccess && looksLikeBook(dest)
+        }
+        if (!ok) {
+            dest.delete()
+            return@withContext null
+        }
 
-        val format = if (isEpub) BookFormat.EPUB else BookFormat.TXT
-        val meta = if (isEpub) runCatching { Epub.readMeta(dest) }.getOrNull() else null
+        val format = sniffFormat(dest) ?: remote.format ?: BookFormat.TXT
+        val meta = if (format == BookFormat.EPUB) runCatching { Epub.readMeta(dest) }.getOrNull() else null
         val book = Book(
             id = id,
             title = meta?.title ?: remote.title,
@@ -286,13 +348,6 @@ object RemoteBooks {
         )
         AppDatabase.get(context).bookDao().upsert(book)
         book
-    }
-
-    /** Some sources produce a placeholder URL that must be resolved to a real file link. */
-    private fun resolveDownload(remote: RemoteBook): String? {
-        val url = remote.downloadUrl ?: return null
-        if (url.startsWith("libgen://")) return resolveLibgenUrl(url.removePrefix("libgen://"))
-        return url
     }
 
     suspend fun alreadyHave(context: Context, remote: RemoteBook): Boolean = withContext(Dispatchers.IO) {
@@ -308,18 +363,53 @@ object RemoteBooks {
 
     // ───────────────────────────── Helpers ─────────────────────────────
 
-    private fun cleanHtml(s: String): String =
-        s.replace(Regex("""<[^>]+>"""), " ")
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
+    private val MD5_RE = Regex("""md5=([a-fA-F0-9]{32})""")
+
+    private fun <T> firstWorking(hosts: List<String>, preferred: String?, fetch: (String) -> T): Pair<String, T> {
+        val order = listOfNotNull(preferred) + hosts.filter { it != preferred }
+        var last: Exception? = null
+        for (h in order) {
+            try {
+                return h to fetch(h)
+            } catch (e: Exception) {
+                last = e
+            }
+        }
+        throw last ?: IllegalStateException("No mirrors")
+    }
+
+    private fun formatFor(ext: String): BookFormat? = when (ext.trim().lowercase()) {
+        "epub" -> BookFormat.EPUB
+        "pdf" -> BookFormat.PDF
+        "txt" -> BookFormat.TXT
+        else -> null
+    }
+
+    /** Mirrors answer errors with an HTML page and status 200; reject those. */
+    private fun looksLikeBook(file: File): Boolean {
+        if (!file.exists() || file.length() < 64) return false
+        if (sniffFormat(file) != null) return true
+        val head = file.inputStream().use { s -> ByteArray(256).let { it.copyOf(s.read(it).coerceAtLeast(0)) } }
+        val start = head.toString(Charsets.UTF_8).trimStart().lowercase()
+        return !(start.startsWith("<!doctype") || start.startsWith("<html"))
+    }
+
+    private fun sniffFormat(file: File): BookFormat? {
+        val head = file.inputStream().use { s -> ByteArray(4).let { it.copyOf(s.read(it).coerceAtLeast(0)) } }
+        return when {
+            head.size >= 2 && head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() -> BookFormat.EPUB
+            head.size >= 4 && String(head, Charsets.US_ASCII) == "%PDF" -> BookFormat.PDF
+            else -> null
+        }
+    }
+
+    internal fun cleanHtml(s: String): String =
+        Html.decodeEntities(s.replace(Regex("""<[^>]+>"""), " "))
+            .replace(' ', ' ')
             .replace(Regex("""\s+"""), " ")
             .trim()
 
-    private fun languageCode(raw: String): String {
+    internal fun languageCode(raw: String): String {
         val l = raw.trim().lowercase()
         return when {
             l.isEmpty() -> ""
@@ -331,7 +421,7 @@ object RemoteBooks {
     }
 
     private fun httpGet(urlStr: String): String {
-        val conn = open(urlStr)
+        val conn = open(urlStr, readTimeout = 15000)
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw RuntimeException("HTTP $code")
@@ -342,24 +432,22 @@ object RemoteBooks {
     }
 
     private fun download(urlStr: String, dest: File) {
-        val conn = open(urlStr)
+        val conn = open(urlStr, readTimeout = 60000)
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw RuntimeException("HTTP $code")
-            conn.inputStream.use { input -> dest.outputStream.use { input.copyTo(it) } }
+            conn.inputStream.use { input -> java.io.FileOutputStream(dest).use { input.copyTo(it) } }
         } finally {
             conn.disconnect()
         }
     }
 
-    private val File.outputStream get() = java.io.FileOutputStream(this)
-
-    private fun open(urlStr: String): HttpURLConnection {
+    private fun open(urlStr: String, readTimeout: Int): HttpURLConnection {
         var current = urlStr
-        repeat(5) {
+        repeat(6) {
             val conn = URL(current).openConnection() as HttpURLConnection
-            conn.connectTimeout = 15000
-            conn.readTimeout = 30000
+            conn.connectTimeout = 8000
+            conn.readTimeout = readTimeout
             conn.instanceFollowRedirects = false
             conn.setRequestProperty("User-Agent", UA)
             conn.setRequestProperty("Accept", "*/*")
@@ -372,6 +460,6 @@ object RemoteBooks {
                 return conn
             }
         }
-        return URL(current).openConnection() as HttpURLConnection
+        throw RuntimeException("Too many redirects")
     }
 }

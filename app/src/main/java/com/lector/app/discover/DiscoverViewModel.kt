@@ -3,10 +3,12 @@ package com.lector.app.discover
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class DiscoverState(
@@ -15,7 +17,9 @@ data class DiscoverState(
     val results: List<RemoteBook> = emptyList(),
     val error: String? = null,
     val searched: Boolean = false,
-    val sources: Set<Source> = setOf(Source.GUTENBERG),
+    val sources: Set<Source> = Source.entries.toSet(),
+    /** Sources that didn't answer in the last search. */
+    val failedSources: List<Source> = emptyList(),
 )
 
 class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
@@ -32,13 +36,13 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
 
     private var searchJob: Job? = null
 
-    fun setQuery(q: String) { _state.value = _state.value.copy(query = q) }
+    fun setQuery(q: String) { _state.update { it.copy(query = q) } }
 
     fun toggleSource(source: Source) {
         val current = _state.value.sources
         val next = if (source in current) current - source else current + source
-        // Keep at least one source selected.
-        _state.value = _state.value.copy(sources = if (next.isEmpty()) current else next)
+        if (next.isEmpty()) return
+        _state.update { it.copy(sources = next) }
         if (_state.value.searched) search()
     }
 
@@ -48,15 +52,23 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
         val sources = _state.value.sources
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
-            _state.value = _state.value.copy(loading = true, error = null, searched = true)
-            val result = runCatching { RemoteBooks.search(q, sources) }
-            _state.value = result.fold(
-                onSuccess = { list -> _state.value.copy(loading = false, results = list, error = if (list.isEmpty()) "Sin resultados." else null) },
-                onFailure = { _state.value.copy(loading = false, error = "No se pudo buscar. Revisa tu conexión.") },
-            )
-            // Mark ones already in the library.
-            val have = result.getOrDefault(emptyList()).filter { RemoteBooks.alreadyHave(getApplication(), it) }.map { it.sourceId }
-            _downloaded.value = _downloaded.value + have
+            _state.update { it.copy(loading = true, error = null, searched = true, results = emptyList(), failedSources = emptyList()) }
+            try {
+                val outcome = RemoteBooks.search(q, sources)
+                val have = outcome.books.filter { RemoteBooks.alreadyHave(getApplication(), it) }.map { it.sourceId }
+                _downloaded.update { it + have }
+                val error = when {
+                    outcome.books.isNotEmpty() -> null
+                    outcome.failed.size == sources.size -> "No se pudo buscar. Revisa tu conexión."
+                    else -> "Sin resultados."
+                }
+                _state.update { it.copy(loading = false, results = outcome.books, failedSources = outcome.failed, error = error) }
+            } catch (e: CancellationException) {
+                // A newer search replaced this one; it owns the state now.
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(loading = false, error = "No se pudo buscar. Revisa tu conexión.") }
+            }
         }
     }
 
@@ -64,14 +76,22 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
         if (remote.downloadUrl == null) return
         if (_downloading.value.contains(remote.sourceId)) return
         viewModelScope.launch {
-            _downloading.value = _downloading.value + remote.sourceId
-            val book = runCatching { RemoteBooks.download(getApplication(), remote) }.getOrNull()
-            _downloading.value = _downloading.value - remote.sourceId
+            _downloading.update { it + remote.sourceId }
+            val book = try {
+                RemoteBooks.download(getApplication(), remote)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            } finally {
+                _downloading.update { it - remote.sourceId }
+            }
             if (book != null) {
-                _downloaded.value = _downloaded.value + remote.sourceId
+                _downloaded.update { it + remote.sourceId }
                 onDone(book.id)
             } else {
-                _state.value = _state.value.copy(error = "No se pudo descargar «${remote.title}».")
+                val hint = if (remote.externalUrl != null) " Prueba «Ver en web»." else ""
+                _state.update { it.copy(error = "No se pudo descargar «${remote.title}».$hint") }
             }
         }
     }
