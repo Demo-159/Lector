@@ -1,7 +1,7 @@
 # Lector
 
 Lector de libros digitales para Android, nativo (Kotlin + Jetpack Compose).
-Pensado para leer cómodo, guardar el progreso solo, y buscar libros gratis y legales en Internet.
+Pensado para leer cómodo, guardar el progreso solo, y buscar libros gratis en Internet.
 
 ## Qué hace
 
@@ -13,7 +13,7 @@ Pensado para leer cómodo, guardar el progreso solo, y buscar libros gratis y le
 - **Diccionario al tocar una palabra:** toca cualquier palabra del texto y ves su definición.
   Funciona sin conexión. También hay una pestaña de diccionario con buscador y palabras guardadas.
 - **Buscar libros en Internet:** busca en Project Gutenberg (API Gutendex), descarga en un toque y
-  lee. Solo fuentes gratuitas y legales (dominio público). Los libros en español aparecen primero.
+  lee. Solo fuentes gratuitas. Los libros en español aparecen primero.
 - **Tu ritmo:** velocidad de lectura, minutos por día, libros terminados y palabras guardadas.
   Sin rachas que presionen.
 
